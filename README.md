@@ -2,6 +2,10 @@
 
 # Laravel Go Autentique
 
+[![Release](https://img.shields.io/github/v/release/jeffersongoncalves/laravel-go-autentique?style=flat-square)](https://github.com/jeffersongoncalves/laravel-go-autentique/releases)
+[![Tests](https://img.shields.io/github/actions/workflow/status/jeffersongoncalves/laravel-go-autentique/tests.yml?branch=main&label=tests&style=flat-square)](https://github.com/jeffersongoncalves/laravel-go-autentique/actions/workflows/tests.yml)
+[![License](https://img.shields.io/github/license/jeffersongoncalves/laravel-go-autentique?style=flat-square)](LICENSE.md)
+
 [Autentique](https://www.autentique.com.br) (Brazilian e-signature) GraphQL client for [Laravel for Go](https://laravel.com/go). It covers:
 
 - the account
