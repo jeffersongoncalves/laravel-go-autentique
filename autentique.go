@@ -1,6 +1,7 @@
 // Package autentique is an Autentique (Brazilian e-signature) GraphQL client for Laravel for Go:
-// account, documents (with multipart upload), signers, signature links and folders, plus webhook
-// signature verification and event parsing.
+// account, documents (with multipart upload), signers, signature links and folders. It also keeps
+// documents and signatures in the database, with queued jobs to create and sync them and a webhook
+// route that updates them.
 package autentique
 
 import (
@@ -16,7 +17,10 @@ import (
 	"strings"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
 	"go.laravel.com/httpclient"
+	"go.laravel.com/routing"
+	"go.laravel.com/schedule"
 )
 
 // Object is a JSON object.
@@ -31,15 +35,28 @@ const (
 
 // Config holds the package settings, read from AUTENTIQUE_* env vars.
 type Config struct {
-	Token         string // AUTENTIQUE_TOKEN
-	URL           string // AUTENTIQUE_URL, default https://api.autentique.com.br/v2/graphql
-	Sandbox       bool   // AUTENTIQUE_SANDBOX: create sandbox documents and list them
-	WebhookSecret string // AUTENTIQUE_WEBHOOK_SECRET, for VerifyWebhook
+	Token   string // AUTENTIQUE_TOKEN
+	URL     string // AUTENTIQUE_URL, default https://api.autentique.com.br/v2/graphql
+	Sandbox bool   // AUTENTIQUE_SANDBOX: create sandbox documents and list them
+	// WebhookSecret (AUTENTIQUE_WEBHOOK_SECRET) checks webhooks. Without it there is no webhook route.
+	WebhookSecret string
+	// WebhookPath (AUTENTIQUE_WEBHOOK_PATH), default autentique/webhook. Empty leaves the route out.
+	WebhookPath string
+	// WebhookPruneAfterDays (AUTENTIQUE_WEBHOOK_PRUNE_AFTER_DAYS), default 30.
+	WebhookPruneAfterDays int
+	// RateLimit (AUTENTIQUE_RATE_LIMIT_MAX_ATTEMPTS), default 60: requests per minute of the
+	// package's jobs, counted in the default cache store. 0 turns it off.
+	RateLimit int
+	// QueueConnection (AUTENTIQUE_QUEUE_CONNECTION) and Queue (AUTENTIQUE_QUEUE) are where the
+	// package's jobs go; empty for the app's defaults.
+	QueueConnection string
+	Queue           string
 }
 
 // DefaultConfig is the config without env vars.
 func DefaultConfig() Config {
-	return Config{URL: "https://api.autentique.com.br/v2/graphql"}
+	return Config{URL: "https://api.autentique.com.br/v2/graphql", WebhookPath: "autentique/webhook",
+		WebhookPruneAfterDays: 30, RateLimit: 60}
 }
 
 // ErrMissingToken is returned when AUTENTIQUE_TOKEN is empty.
@@ -98,7 +115,9 @@ func WithConfig(cfg Config) *Autentique {
 	return &Autentique{config: cfg}
 }
 
-// Register reads AUTENTIQUE_* and installs the client.
+// Register reads AUTENTIQUE_* and installs the client, the migration and the jobs. With a webhook
+// secret it also adds the webhook route (no middleware group, named autentique.webhook) and the
+// daily prune of old calls.
 func (a *Autentique) Register(app *laravel.Registrar) error {
 	env := app.Env()
 	cfg := DefaultConfig()
@@ -106,11 +125,29 @@ func (a *Autentique) Register(app *laravel.Registrar) error {
 	cfg.URL = env.String("AUTENTIQUE_URL", cfg.URL)
 	cfg.Sandbox = env.Bool("AUTENTIQUE_SANDBOX", false)
 	cfg.WebhookSecret = env.String("AUTENTIQUE_WEBHOOK_SECRET", "")
+	cfg.WebhookPath = env.String("AUTENTIQUE_WEBHOOK_PATH", cfg.WebhookPath)
+	cfg.WebhookPruneAfterDays = env.Int("AUTENTIQUE_WEBHOOK_PRUNE_AFTER_DAYS", cfg.WebhookPruneAfterDays)
+	cfg.RateLimit = env.Int("AUTENTIQUE_RATE_LIMIT_MAX_ATTEMPTS", cfg.RateLimit)
+	cfg.QueueConnection = env.String("AUTENTIQUE_QUEUE_CONNECTION", "")
+	cfg.Queue = env.String("AUTENTIQUE_QUEUE", "")
 	for _, configure := range a.configure {
 		configure(&cfg)
 	}
 	a.config = cfg
 	app.Services(a)
+	app.Migrations(Migrations...)
+	app.Jobs(CreateDocument{}, SyncDocument{}, ProcessWebhookCall{})
+	if webhook := strings.Trim(cfg.WebhookPath, "/"); cfg.WebhookSecret != "" && webhook != "" {
+		app.Bare(func(route *routing.Router, _ *config.Config) {
+			route.Post("/"+webhook, a.receive).Name("autentique.webhook")
+		})
+		app.Schedule(func(_ context.Context, s *schedule.Schedule) {
+			s.Call("autentique:prune-webhook-calls", func(ctx context.Context) error {
+				_, err := PruneWebhookCalls(ctx)
+				return err
+			}).Daily()
+		})
+	}
 	return nil
 }
 
@@ -346,7 +383,8 @@ func VerifyWebhook(body []byte, signature, secret string) bool {
 	return hmac.Equal(mac.Sum(nil), expected)
 }
 
-// WebhookEvent is a decoded webhook payload.
+// WebhookEvent is a decoded webhook payload. [ProcessWebhookCall] dispatches it as an event, once
+// the stored documents are up to date.
 type WebhookEvent struct {
 	Payload Object
 }
